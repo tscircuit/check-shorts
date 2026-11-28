@@ -29,9 +29,47 @@ const getTraceLayerSegments = (
     currentRoute = [];
   };
 
-  for (const point of trace.route) {
+  for (let i = 0; i < trace.route.length; i++) {
+    const point = trace.route[i]!;
     if ("layer" in point && point.layer === layer) {
       currentRoute.push(point);
+      continue;
+    }
+
+    if (point.route_type === "via") {
+      const prevWire = currentRoute[currentRoute.length - 1];
+      if (
+        prevWire &&
+        prevWire.route_type === "wire" &&
+        (prevWire.x !== point.x || prevWire.y !== point.y)
+      ) {
+        currentRoute.push({
+          route_type: "wire",
+          x: point.x,
+          y: point.y,
+          width: prevWire.width,
+          layer,
+        });
+      }
+      flushCurrentRoute();
+
+      const nextPoint = trace.route[i + 1];
+      if (
+        nextPoint &&
+        nextPoint.route_type === "wire" &&
+        nextPoint.layer === layer &&
+        (nextPoint.x !== point.x || nextPoint.y !== point.y)
+      ) {
+        currentRoute = [
+          {
+            route_type: "wire",
+            x: point.x,
+            y: point.y,
+            width: nextPoint.width,
+            layer,
+          },
+        ];
+      }
       continue;
     }
 
