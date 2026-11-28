@@ -1,4 +1,4 @@
-import { decode } from "fast-png";
+import { convertIndexedToRgb, decode } from "fast-png";
 
 export const getMaskFromPng = (pngBytes: Uint8Array): Uint8Array => {
   const png = decode(pngBytes);
@@ -6,13 +6,20 @@ export const getMaskFromPng = (pngBytes: Uint8Array): Uint8Array => {
 
   if (png.depth !== 8) return mask;
 
+  const samples = png.palette ? convertIndexedToRgb(png) : png.data;
+  const channels = png.palette ? (png.palette[0]?.length ?? 3) : png.channels;
+
   for (let pixelIndex = 0; pixelIndex < mask.length; pixelIndex++) {
-    const sourceIndex = pixelIndex * png.channels;
+    const sourceIndex = pixelIndex * channels;
+    const red = Number(samples[sourceIndex] ?? 0);
+    const green = channels >= 3 ? Number(samples[sourceIndex + 1] ?? 0) : red;
+    const blue = channels >= 3 ? Number(samples[sourceIndex + 2] ?? 0) : red;
     const alpha =
-      png.channels >= 4 ? Number(png.data[sourceIndex + 3] ?? 0) : 255;
-    const red = Number(png.data[sourceIndex] ?? 0);
-    const green = Number(png.data[sourceIndex + 1] ?? red);
-    const blue = Number(png.data[sourceIndex + 2] ?? red);
+      channels === 4
+        ? Number(samples[sourceIndex + 3] ?? 0)
+        : channels === 2
+          ? Number(samples[sourceIndex + 1] ?? 0)
+          : 255;
 
     if (alpha > 127 && red + green + blue > 0) {
       mask[pixelIndex] = 1;
