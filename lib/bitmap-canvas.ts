@@ -6,7 +6,12 @@ import {
   isPointInsidePolygon,
   pointToSegmentDistance,
 } from "@tscircuit/math-utils";
-import { applyToPoint, identity, type Matrix } from "transformation-matrix";
+import {
+  applyToPoint,
+  identity,
+  inverse,
+  type Matrix,
+} from "transformation-matrix";
 
 type PolygonPath = {
   type: "polygon";
@@ -22,6 +27,57 @@ type CirclePath = {
 type PathPart = PolygonPath | CirclePath;
 
 type CanvasStyle = string | CanvasGradient | CanvasPattern;
+
+type CanvasState = {
+  transform: Matrix;
+  fillStyle: CanvasStyle;
+  strokeStyle: CanvasStyle;
+  globalAlpha: number;
+  lineWidth: number;
+  lineCap: "butt" | "round" | "square";
+  lineJoin: "bevel" | "round" | "miter";
+  font: string;
+  textAlign: "start" | "end" | "left" | "right" | "center";
+};
+
+const TWO_PI = Math.PI * 2;
+
+const getArcSweep = (
+  startAngle: number,
+  endAngle: number,
+  counterclockwise: boolean,
+): { delta: number; fullCircle: boolean } => {
+  const rawDelta = endAngle - startAngle;
+  if (!counterclockwise && rawDelta >= TWO_PI - 1e-6) {
+    return { delta: TWO_PI, fullCircle: true };
+  }
+  if (counterclockwise && rawDelta <= -TWO_PI + 1e-6) {
+    return { delta: -TWO_PI, fullCircle: true };
+  }
+  if (Math.abs(rawDelta) < 1e-12) {
+    return { delta: 0, fullCircle: false };
+  }
+  const mod = ((rawDelta % TWO_PI) + TWO_PI) % TWO_PI;
+  if (!counterclockwise) {
+    return mod < 1e-9
+      ? { delta: TWO_PI, fullCircle: true }
+      : { delta: mod, fullCircle: false };
+  }
+  return mod < 1e-9
+    ? { delta: -TWO_PI, fullCircle: true }
+    : { delta: mod - TWO_PI, fullCircle: false };
+};
+
+const isUniformTransform = (matrix: Matrix): boolean => {
+  const sx = Math.hypot(matrix.a, matrix.b);
+  const sy = Math.hypot(matrix.c, matrix.d);
+  const dot = matrix.a * matrix.c + matrix.b * matrix.d;
+  const scaleRef = Math.max(1, sx, sy);
+  return (
+    Math.abs(sx - sy) <= 1e-6 * scaleRef &&
+    Math.abs(dot) <= 1e-6 * scaleRef * scaleRef
+  );
+};
 
 const createBitmapCanvasSurface = (width: number, height: number) =>
   Object.assign(Object.create(null), { width, height }) as {
@@ -77,7 +133,7 @@ export class BitmapCanvasContext {
   textAlign: "start" | "end" | "left" | "right" | "center" = "start";
 
   private transform = identity();
-  private transformStack: Matrix[] = [];
+  private stateStack: CanvasState[] = [];
   private pathParts: PathPart[] = [];
   private currentPolygon: Point[] | null = null;
 
@@ -127,26 +183,64 @@ export class BitmapCanvasContext {
     radius: number,
     startAngle: number,
     endAngle: number,
+    counterclockwise = false,
   ): void {
-    const fullCircle = Math.abs(endAngle - startAngle) >= Math.PI * 2 - 1e-6;
-    const center = transformPoint(this.transform, { x, y });
-    const scaledRadius =
-      radius * Math.hypot(this.transform.a, this.transform.b);
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(radius) ||
+      !Number.isFinite(startAngle) ||
+      !Number.isFinite(endAngle)
+    ) {
+      return;
+    }
+    if (radius < 0) {
+      throw new RangeError(
+        `Failed to execute 'arc': The radius provided (${radius}) is negative.`,
+      );
+    }
 
-    if (fullCircle) {
+    const { delta, fullCircle } = getArcSweep(
+      startAngle,
+      endAngle,
+      counterclockwise,
+    );
+    const center = transformPoint(this.transform, { x, y });
+    const sx = Math.hypot(this.transform.a, this.transform.b);
+    const sy = Math.hypot(this.transform.c, this.transform.d);
+    const scaledRadius = radius * Math.max(sx, sy);
+
+    if (fullCircle && isUniformTransform(this.transform)) {
       this.finishCurrentPolygon();
       this.pathParts.push({
         type: "circle",
         center,
-        radius: scaledRadius,
+        radius: radius * sx,
       });
       return;
     }
 
     if (!this.currentPolygon) this.currentPolygon = [];
-    const steps = Math.max(8, Math.ceil(Math.abs(endAngle - startAngle) / 0.2));
+    if (radius === 0 || delta === 0) {
+      this.currentPolygon.push(
+        transformPoint(this.transform, {
+          x: x + Math.cos(startAngle) * radius,
+          y: y + Math.sin(startAngle) * radius,
+        }),
+      );
+      return;
+    }
+
+    const steps = Math.min(
+      256,
+      Math.max(
+        8,
+        Math.ceil(Math.abs(delta) / 0.15),
+        Math.ceil((Math.abs(delta) * scaledRadius) / 2),
+      ),
+    );
     for (let i = 0; i <= steps; i++) {
-      const t = startAngle + ((endAngle - startAngle) * i) / steps;
+      const t = startAngle + (delta * i) / steps;
       this.currentPolygon.push(
         transformPoint(this.transform, {
           x: x + Math.cos(t) * radius,
@@ -156,8 +250,90 @@ export class BitmapCanvasContext {
     }
   }
 
-  arcTo(x1: number, y1: number): void {
-    this.lineTo(x1, y1);
+  arcTo(x1: number, y1: number, x2: number, y2: number, radius: number): void {
+    if (
+      !Number.isFinite(x1) ||
+      !Number.isFinite(y1) ||
+      !Number.isFinite(x2) ||
+      !Number.isFinite(y2) ||
+      !Number.isFinite(radius)
+    ) {
+      return;
+    }
+    if (radius < 0) {
+      throw new RangeError(
+        `Failed to execute 'arcTo': The radius provided (${radius}) is negative.`,
+      );
+    }
+
+    if (!this.currentPolygon || this.currentPolygon.length === 0) {
+      this.moveTo(x1, y1);
+      return;
+    }
+
+    const det =
+      this.transform.a * this.transform.d - this.transform.b * this.transform.c;
+    if (Math.abs(det) < 1e-12) {
+      this.lineTo(x1, y1);
+      return;
+    }
+
+    const lastWorld = this.currentPolygon[this.currentPolygon.length - 1]!;
+    const p0 = applyToPoint(inverse(this.transform), lastWorld) as Point;
+
+    const dx1 = p0.x - x1;
+    const dy1 = p0.y - y1;
+    const len1 = Math.hypot(dx1, dy1);
+    const dx2 = x2 - x1;
+    const dy2 = y2 - y1;
+    const len2 = Math.hypot(dx2, dy2);
+
+    if (radius === 0 || len1 < 1e-9 || len2 < 1e-9) {
+      this.lineTo(x1, y1);
+      return;
+    }
+
+    const u1x = dx1 / len1;
+    const u1y = dy1 / len1;
+    const u2x = dx2 / len2;
+    const u2y = dy2 / len2;
+
+    const cross = u1x * u2y - u1y * u2x;
+    if (Math.abs(cross) < 1e-9) {
+      this.lineTo(x1, y1);
+      return;
+    }
+
+    const dot = Math.max(-1, Math.min(1, u1x * u2x + u1y * u2y));
+    const halfAngle = Math.acos(dot) / 2;
+    const tanHalf = Math.tan(halfAngle);
+    const sinHalf = Math.sin(halfAngle);
+    if (Math.abs(tanHalf) < 1e-9 || Math.abs(sinHalf) < 1e-9) {
+      this.lineTo(x1, y1);
+      return;
+    }
+
+    const tangentDist = radius / tanHalf;
+    const t1x = x1 + u1x * tangentDist;
+    const t1y = y1 + u1y * tangentDist;
+    const t2x = x1 + u2x * tangentDist;
+    const t2y = y1 + u2y * tangentDist;
+
+    const bx = u1x + u2x;
+    const by = u1y + u2y;
+    const bLen = Math.hypot(bx, by);
+    if (bLen < 1e-9) {
+      this.lineTo(x1, y1);
+      return;
+    }
+
+    const centerDist = radius / sinHalf;
+    const cx = x1 + (bx / bLen) * centerDist;
+    const cy = y1 + (by / bLen) * centerDist;
+
+    const startAngle = Math.atan2(t1y - cy, t1x - cx);
+    const endAngle = Math.atan2(t2y - cy, t2x - cx);
+    this.arc(cx, cy, radius, startAngle, endAngle, cross > 0);
   }
 
   ellipse(
@@ -168,20 +344,50 @@ export class BitmapCanvasContext {
     rotation: number,
     startAngle: number,
     endAngle: number,
+    counterclockwise = false,
   ): void {
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(radiusX) ||
+      !Number.isFinite(radiusY) ||
+      !Number.isFinite(rotation) ||
+      !Number.isFinite(startAngle) ||
+      !Number.isFinite(endAngle)
+    ) {
+      return;
+    }
+    if (radiusX < 0 || radiusY < 0) {
+      throw new RangeError(
+        "Failed to execute 'ellipse': The radius provided is negative.",
+      );
+    }
+
+    const { delta } = getArcSweep(startAngle, endAngle, counterclockwise);
     if (!this.currentPolygon) this.currentPolygon = [];
-    const steps = Math.max(
-      16,
-      Math.ceil(Math.abs(endAngle - startAngle) / 0.15),
+    const scale = Math.max(
+      Math.hypot(this.transform.a, this.transform.b),
+      Math.hypot(this.transform.c, this.transform.d),
     );
+    const maxScaledRadius = Math.max(radiusX, radiusY) * scale;
+    const steps = Math.min(
+      256,
+      Math.max(
+        16,
+        Math.ceil(Math.abs(delta) / 0.15),
+        Math.ceil((Math.abs(delta) * maxScaledRadius) / 2),
+      ),
+    );
+    const cosRot = Math.cos(rotation);
+    const sinRot = Math.sin(rotation);
     for (let i = 0; i <= steps; i++) {
-      const t = startAngle + ((endAngle - startAngle) * i) / steps;
+      const t = startAngle + (delta * i) / steps;
       const localX = Math.cos(t) * radiusX;
       const localY = Math.sin(t) * radiusY;
       this.currentPolygon.push(
         transformPoint(this.transform, {
-          x: x + localX * Math.cos(rotation) - localY * Math.sin(rotation),
-          y: y + localX * Math.sin(rotation) + localY * Math.cos(rotation),
+          x: x + localX * cosRot - localY * sinRot,
+          y: y + localX * sinRot + localY * cosRot,
         }),
       );
     }
@@ -209,11 +415,34 @@ export class BitmapCanvasContext {
   }
 
   save(): void {
-    this.transformStack.push({ ...this.transform });
+    this.stateStack.push({
+      transform: { ...this.transform },
+      fillStyle: this.fillStyle,
+      strokeStyle: this.strokeStyle,
+      globalAlpha: this.globalAlpha,
+      lineWidth: this.lineWidth,
+      lineCap: this.lineCap,
+      lineJoin: this.lineJoin,
+      font: this.font,
+      textAlign: this.textAlign,
+    });
   }
 
   restore(): void {
-    this.transform = this.transformStack.pop() ?? identity();
+    const state = this.stateStack.pop();
+    if (!state) {
+      this.transform = identity();
+      return;
+    }
+    this.transform = state.transform;
+    this.fillStyle = state.fillStyle;
+    this.strokeStyle = state.strokeStyle;
+    this.globalAlpha = state.globalAlpha;
+    this.lineWidth = state.lineWidth;
+    this.lineCap = state.lineCap;
+    this.lineJoin = state.lineJoin;
+    this.font = state.font;
+    this.textAlign = state.textAlign;
   }
 
   clip(): void {}
